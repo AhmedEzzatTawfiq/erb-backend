@@ -12,6 +12,7 @@ import { CreateSupplierDto } from './dto/create-supplier.dto';
 import { UpdateSupplierDto } from './dto/update-supplier.dto';
 import { GetSuppliersQueryDto } from './dto/get-suppliers-query.dto';
 import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
+import { RedisService } from 'src/redis/redis.service';
 
 @Injectable()
 export class SuppliersService {
@@ -20,12 +21,16 @@ export class SuppliersService {
     private readonly supplierRepository: Repository<Supplier>,
 
     private readonly cloudinaryService: CloudinaryService,
+
+    private readonly redisService: RedisService,
   ) { }
 
   async create(createSupplierDto: CreateSupplierDto) {
     const supplier = this.supplierRepository.create(createSupplierDto);
 
-    return this.supplierRepository.save(supplier);
+    const saved = await this.supplierRepository.save(supplier);
+    await this.invalidateSuppliersListCache();
+    return saved;
   }
 
   async uploadAvatar(id: string, file: Express.Multer.File) {
@@ -46,6 +51,7 @@ export class SuppliersService {
       supplier.avatarPublicId = newAvatar.publicId;
 
       const updatedSupplier = await this.supplierRepository.save(supplier);
+      await this.invalidateSuppliersListCache();
 
       if (oldPublicId) {
         try {
@@ -90,6 +96,7 @@ export class SuppliersService {
       supplier.avatarPublicId = null;
 
       await this.supplierRepository.save(supplier);
+      await this.invalidateSuppliersListCache();
 
       return supplier;
 
@@ -99,6 +106,25 @@ export class SuppliersService {
   }
 
   async findAll(query?: GetSuppliersQueryDto) {
+    const cacheKey = await this.redisService.buildVersionedKey(
+      'suppliers:list',
+      'suppliers:version',
+      {
+        page: query?.page ?? 1,
+        limit: query?.limit ?? 10,
+        search: query?.search?.trim() ?? '',
+        status: query?.status ?? 'all',
+        sortField: query?.sortField ?? 'companyName',
+        sortOrder: query?.sortOrder ?? 'asc',
+      },
+    );
+
+    return this.redisService.getOrSetWithLock(cacheKey, 300, () =>
+      this.fetchSuppliersFromDatabase(query),
+    );
+  }
+
+  private async fetchSuppliersFromDatabase(query?: GetSuppliersQueryDto) {
     const page = query?.page ?? 1;
     const limit = query?.limit ?? 10;
     const search = query?.search;
@@ -167,7 +193,9 @@ export class SuppliersService {
 
     Object.assign(supplier, updateSupplierDto);
 
-    return this.supplierRepository.save(supplier);
+    const saved = await this.supplierRepository.save(supplier);
+    await this.invalidateSuppliersListCache();
+    return saved;
   }
 
   async remove(id: string) {
@@ -175,9 +203,14 @@ export class SuppliersService {
 
     supplier.isDeleted = true;
     await this.supplierRepository.save(supplier);
+    await this.invalidateSuppliersListCache();
 
     return {
       message: 'Supplier deleted successfully',
     };
+  }
+
+  private async invalidateSuppliersListCache() {
+    await this.redisService.bumpVersion('suppliers:version');
   }
 }

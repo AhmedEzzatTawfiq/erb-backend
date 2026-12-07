@@ -8,6 +8,7 @@ import { EmployeeStatus } from './enums/employee-status.enum';
 import { GetEmployeesQueryDto } from './dto/get-employees-query.dto';
 import { Department } from 'src/departments/entities/department.entity';
 import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
+import { RedisService } from 'src/redis/redis.service';
 
 @Injectable()
 export class EmployeesService {
@@ -19,6 +20,8 @@ export class EmployeesService {
     private readonly departmentRepository: Repository<Department>,
 
     private readonly cloudinaryService: CloudinaryService,
+
+    private readonly redisService: RedisService,
 
   ) { }
 
@@ -54,6 +57,7 @@ export class EmployeesService {
     })
 
     const savedEmployee = await this.employeeRepository.save(employee)
+    await this.invalidateEmployeesListCache();
 
     return this.findOne(savedEmployee.id)
   }
@@ -76,6 +80,7 @@ export class EmployeesService {
       employee.avatarPublicId = newAvatar.publicId;
 
       const updatedEmployee = await this.employeeRepository.save(employee);
+      await this.invalidateEmployeesListCache();
 
       if (oldPublicId) {
         try {
@@ -120,6 +125,7 @@ export class EmployeesService {
       employee.avatarPublicId = null;
 
       await this.employeeRepository.save(employee);
+      await this.invalidateEmployeesListCache();
 
       return employee;
       
@@ -130,6 +136,26 @@ export class EmployeesService {
 
 
   async findAll(query: GetEmployeesQueryDto) {
+    const cacheKey = await this.redisService.buildVersionedKey(
+      'employees:list',
+      'employees:version',
+      {
+        page: query.page ?? 1,
+        limit: query.limit ?? 10,
+        status: query.status ?? 'all',
+        departmentId: query.departmentId ?? '',
+        search: query.search?.trim() ?? '',
+        sortField: query.sortField ?? 'hireDate',
+        sortOrder: query.sortOrder ?? 'asc',
+      },
+    );
+
+    return this.redisService.getOrSetWithLock(cacheKey, 300, () =>
+      this.fetchEmployeesFromDatabase(query),
+    );
+  }
+
+  private async fetchEmployeesFromDatabase(query: GetEmployeesQueryDto) {
     const { status, departmentId, search, page, limit, sortField, sortOrder } = query;
 
     const skip = (page - 1) * limit;
@@ -233,7 +259,9 @@ export class EmployeesService {
       employee.hireDate = new Date(hireDate)
     }
 
-    return this.employeeRepository.save(employee)
+    const saved = await this.employeeRepository.save(employee)
+    await this.invalidateEmployeesListCache();
+    return saved;
 
   }
 
@@ -243,10 +271,15 @@ export class EmployeesService {
     employee.status = EmployeeStatus.INACTIVE;
 
     await this.employeeRepository.save(employee)
+    await this.invalidateEmployeesListCache();
 
     return {
       message: 'Employee deactivated successfully'
     }
+  }
+
+  private async invalidateEmployeesListCache() {
+    await this.redisService.bumpVersion('employees:version');
   }
 
 }

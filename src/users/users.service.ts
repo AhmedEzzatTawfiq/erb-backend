@@ -8,6 +8,7 @@ import { GetUsersQueryDto } from './dto/get-users-query.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { UserSessionsService } from 'src/user-sessions/user-sessions.service';
 import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
+import { RedisService } from 'src/redis/redis.service';
 
 @Injectable()
 export class UsersService {
@@ -16,6 +17,7 @@ export class UsersService {
     private readonly userRepository: Repository<User>,
     private readonly userSessionsService: UserSessionsService,
     private readonly cloudinaryService: CloudinaryService,
+    private readonly redisService: RedisService,
   ) { }
 
   async findByEmail(email: string): Promise<User | null> {
@@ -38,18 +40,20 @@ export class UsersService {
   }
 
   async findUserById(id: string): Promise<User | null> {
-    return await this.userRepository.findOne({
-      where: { id },
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        role: true,
-        status: true,
-        avatar: true,
-        avatarPublicId: true,
-      }
-    })
+    return this.redisService.getOrSetWithLock(`users:item:${id}`, 300, () =>
+      this.userRepository.findOne({
+        where: { id },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          role: true,
+          status: true,
+          avatar: true,
+          avatarPublicId: true,
+        },
+      }),
+    );
   }
 
   async create(createUserDto: CreateUserDto): Promise<User> {
@@ -63,12 +67,14 @@ export class UsersService {
 
     const user = this.userRepository.create(createUserDto)
 
-    return await this.userRepository.save(user)
+    const saved = await this.userRepository.save(user);
+    await this.invalidateUsersCache();
+    return saved;
   }
 
   async uploadAvatar(id: string, file: Express.Multer.File) {
 
-    const user = await this.findUserById(id);
+    const user = await this.userRepository.findOne({ where: { id } });
 
     if (!user) {
       throw new NotFoundException('User not found');
@@ -84,6 +90,7 @@ export class UsersService {
       user.avatarPublicId = newAvatar.publicId;
 
       const updatedUser = await this.userRepository.save(user);
+      await this.invalidateUsersCache(id);
 
       if (oldPublicId) {
         try {
@@ -109,7 +116,7 @@ export class UsersService {
   }
 
   async deleteAvatar(id: string) {
-    const user = await this.findUserById(id);
+    const user = await this.userRepository.findOne({ where: { id } });
 
     if (!user) {
       throw new NotFoundException('User not found');
@@ -128,6 +135,7 @@ export class UsersService {
       user.avatarPublicId = null;
 
       await this.userRepository.save(user);
+      await this.invalidateUsersCache(id);
 
       return user;
 
@@ -137,7 +145,37 @@ export class UsersService {
   }
 
 
-  async findAll({
+  async findAll(query: GetUsersQueryDto = new GetUsersQueryDto()) {
+    const {
+      page = 1,
+      limit = 6,
+      search = '',
+      status,
+      role,
+      sortField = 'createdAt',
+      sortOrder = 'desc',
+    } = query;
+
+    const cacheKey = await this.redisService.buildVersionedKey(
+      'users:list',
+      'users:version',
+      {
+        page,
+        limit,
+        search: search.trim(),
+        status: status ?? 'all',
+        role: role ?? 'all',
+        sortField,
+        sortOrder,
+      },
+    );
+
+    return this.redisService.getOrSetWithLock(cacheKey, 300, () =>
+      this.fetchUsersFromDatabase(query),
+    );
+  }
+
+  private async fetchUsersFromDatabase({
     page = 1,
     limit = 6,
     search = '',
@@ -229,7 +267,9 @@ export class UsersService {
 
     user.name = updateProfileDto.name;
 
-    return this.userRepository.save(user);
+    const saved = await this.userRepository.save(user);
+    await this.invalidateUsersCache(userId);
+    return saved;
   }
 
 
@@ -244,7 +284,9 @@ export class UsersService {
       throw new NotFoundException('User not found');
     }
 
-    return this.userRepository.save(user);
+    const saved = await this.userRepository.save(user);
+    await this.invalidateUsersCache(userId);
+    return saved;
 
   }
 
@@ -267,6 +309,14 @@ export class UsersService {
 
     // Delete user
     await this.userRepository.remove(user);
+    await this.invalidateUsersCache(userId);
+  }
+
+  private async invalidateUsersCache(userId?: string) {
+    await this.redisService.bumpVersion('users:version');
+    if (userId) {
+      await this.redisService.deleteKey(`users:item:${userId}`);
+    }
   }
 
 

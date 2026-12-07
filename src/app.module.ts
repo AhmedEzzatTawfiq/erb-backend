@@ -17,6 +17,9 @@ import { InvoicesModule } from './invoices/invoices.module';
 import { EmployeesModule } from './employees/employees.module';
 import { DepartmentsModule } from './departments/departments.module';
 import { ScheduleModule } from '@nestjs/schedule';
+import { RedisModule } from './redis/redis.module';
+import { DashboardModule } from './dashboard/dashboard.module';
+
 
 @Module({
   imports: [
@@ -53,6 +56,8 @@ import { ScheduleModule } from '@nestjs/schedule';
     InvoicesModule,
     EmployeesModule,
     DepartmentsModule,
+    RedisModule,
+    DashboardModule,
   ],
   controllers: [AppController],
   providers: [AppService],

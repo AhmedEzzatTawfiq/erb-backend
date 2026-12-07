@@ -5,6 +5,7 @@ import { InjectRepository } from '@nestjs/typeorm';
 import { Employee } from 'src/employees/entities/employee.entity';
 import { Department } from './entities/department.entity';
 import { Repository } from 'typeorm';
+import { RedisService } from 'src/redis/redis.service';
 
 @Injectable()
 export class DepartmentsService {
@@ -15,6 +16,8 @@ export class DepartmentsService {
 
     @InjectRepository(Department)
     private readonly departmentRepository: Repository<Department>,
+
+    private readonly redisService: RedisService,
   ) { }
 
   async create(createDepartmentDto: CreateDepartmentDto) {
@@ -30,15 +33,19 @@ export class DepartmentsService {
 
     const department = this.departmentRepository.create(createDepartmentDto)
 
-    return this.departmentRepository.save(department)
+    const saved = await this.departmentRepository.save(department);
+    await this.redisService.deleteKey('departments:all');
+    return saved;
   }
 
   async findAll() {
-    return this.departmentRepository.find({
-      order: {
-        name: 'ASC',
-      }
-    })
+    return this.redisService.getOrSetWithLock('departments:all', 600, () =>
+      this.departmentRepository.find({
+        order: {
+          name: 'ASC',
+        }
+      }),
+    );
   }
 
   async findOne(id: string) {
@@ -79,7 +86,12 @@ export class DepartmentsService {
 
     Object.assign(department, updateDepartmentDto)
 
-    return this.departmentRepository.save(department)
+    const saved = await this.departmentRepository.save(department);
+    await Promise.all([
+      this.redisService.deleteKey('departments:all'),
+      this.redisService.bumpVersion('employees:version'),
+    ]);
+    return saved;
   }
 
   async remove(id: string) {
@@ -102,6 +114,7 @@ export class DepartmentsService {
     }
 
     await this.departmentRepository.remove(department)
+    await this.redisService.deleteKey('departments:all');
 
     return {
       message: 'Department deleted successfully',

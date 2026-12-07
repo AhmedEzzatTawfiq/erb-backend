@@ -12,6 +12,7 @@ import { UpdatePurchaseOrderDto } from './dto/update-purchase-order.dto';
 import { PurchaseOrderItem } from './entities/purchase-order-item.entity';
 import { PurchaseOrderStatus } from './enums/purchase-order-status.enum';
 import { Product } from 'src/products/entities/product.entity';
+import { RedisService } from 'src/redis/redis.service';
 
 @Injectable()
 export class PurchaseOrdersService {
@@ -24,6 +25,8 @@ export class PurchaseOrdersService {
     private readonly productsService: ProductsService,
 
     private readonly dataSource: DataSource,
+
+    private readonly redisService: RedisService,
   ) { }
 
   async create(createPurchaseOrderDto: CreatePurchaseOrderDto) {
@@ -31,7 +34,7 @@ export class PurchaseOrdersService {
 
     await this.suppliersService.findOne(supplierId);
 
-    return this.dataSource.transaction(
+    const created = await this.dataSource.transaction(
       async (manager) => {
         let totalAmount = 0;
 
@@ -69,18 +72,23 @@ export class PurchaseOrdersService {
         return manager.save(savedPurchaseOrder);
       },
     );
+
+    await this.redisService.deleteKey('purchase-orders:all');
+    return created;
   }
 
 
   async findAll() {
-    return this.purchaseOrderRepository.find({
-      relations: {
-        supplier: true,
-        items: {
-          product: true,
+    return this.redisService.getOrSetWithLock('purchase-orders:all', 120, () =>
+      this.purchaseOrderRepository.find({
+        relations: {
+          supplier: true,
+          items: {
+            product: true,
+          },
         },
-      },
-    });
+      }),
+    );
   }
 
   async findOne(id: string) {
@@ -115,9 +123,11 @@ export class PurchaseOrdersService {
       updatePurchaseOrderDto,
     );
 
-    return this.purchaseOrderRepository.save(
+    const saved = await this.purchaseOrderRepository.save(
       purchaseOrder,
     );
+    await this.redisService.deleteKey('purchase-orders:all');
+    return saved;
   }
 
   async remove(id: string) {
@@ -126,6 +136,7 @@ export class PurchaseOrdersService {
     await this.purchaseOrderRepository.remove(
       purchaseOrder,
     );
+    await this.redisService.deleteKey('purchase-orders:all');
 
     return {
       message: 'Purchase order deleted successfully',
@@ -145,7 +156,9 @@ export class PurchaseOrdersService {
   
     purchaseOrder.status = status;
   
-    return this.purchaseOrderRepository.save(purchaseOrder);
+    const saved = await this.purchaseOrderRepository.save(purchaseOrder);
+    await this.redisService.deleteKey('purchase-orders:all');
+    return saved;
   }
 
   async receive(id: string) {
@@ -155,7 +168,7 @@ export class PurchaseOrdersService {
       throw new ConflictException(`Purchase order cannot be received from ${purchaseOrder.status} status`);
     }
   
-    return this.dataSource.transaction(
+    const received = await this.dataSource.transaction(
       async (manager) => {
         for (const item of purchaseOrder.items) {
           const product = await manager.findOne(Product, {
@@ -176,6 +189,13 @@ export class PurchaseOrdersService {
         return manager.save(PurchaseOrder, purchaseOrder);
       },
     );
+
+    await Promise.all([
+      this.redisService.deleteKey('purchase-orders:all'),
+      this.redisService.bumpVersion('products:version'),
+    ]);
+
+    return received;
   }
 
 }

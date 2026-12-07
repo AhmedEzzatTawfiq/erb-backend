@@ -9,6 +9,7 @@ import { GetProductsQueryDto } from './dto/get-products-query.dto';
 import { CategoriesService } from 'src/categories/categories.service';
 import { OrderLine } from 'src/orders/entities/order-line.entity';
 import { CloudinaryService } from 'src/cloudinary/cloudinary.service';
+import { RedisService } from 'src/redis/redis.service';
 
 @Injectable()
 export class ProductsService {
@@ -22,6 +23,8 @@ export class ProductsService {
     private readonly categoriesService: CategoriesService,
 
     private readonly cloudinaryService: CloudinaryService,
+
+    private readonly redisService: RedisService,
   ) { }
 
   async create(createProductDto: CreateProductDto) {
@@ -38,7 +41,9 @@ export class ProductsService {
     await this.categoriesService.findOne(createProductDto.categoryId);
 
     const product = this.productRepository.create(createProductDto);
-    return await this.productRepository.save(product);
+    const saved = await this.productRepository.save(product);
+    await this.invalidateProductsListCache();
+    return saved;
   }
 
   async uploadAvatar(id: string, file: Express.Multer.File) {
@@ -59,6 +64,7 @@ export class ProductsService {
       product.avatarPublicId = newAvatar.publicId;
 
       const updatedProduct = await this.productRepository.save(product);
+      await this.invalidateProductsListCache();
 
       if (oldPublicId) {
         try {
@@ -103,6 +109,7 @@ export class ProductsService {
       product.avatarPublicId = null;
 
       await this.productRepository.save(product);
+      await this.invalidateProductsListCache();
 
       return product;
 
@@ -112,6 +119,24 @@ export class ProductsService {
   }
 
   async findAll(query: GetProductsQueryDto) {
+    const cacheKey = await this.redisService.buildVersionedKey(
+      'products:list',
+      'products:version',
+      {
+        page: query.page ?? 1,
+        limit: query.limit ?? 10,
+        search: query.search?.trim() ?? '',
+        categoryId: query.categoryId ?? '',
+        lowStock: Boolean(query.lowStock),
+      },
+    );
+
+    return this.redisService.getOrSetWithLock(cacheKey, 300, () =>
+      this.fetchProductsFromDatabase(query),
+    );
+  }
+
+  private async fetchProductsFromDatabase(query: GetProductsQueryDto) {
     const { page, limit, search, categoryId, lowStock } = query;
 
     const skip = (page - 1) * limit;
@@ -155,6 +180,13 @@ export class ProductsService {
     };
   }
 
+  private async invalidateProductsListCache() {
+    await Promise.all([
+      this.redisService.bumpVersion('products:version'),
+      this.redisService.bumpVersion('dashboard:version'),
+    ]);
+  }
+
   async findOne(id: string) {
     const product = await this.productRepository.findOne({
       where: { id },
@@ -188,7 +220,9 @@ export class ProductsService {
     }
 
     Object.assign(product, updateProductDto);
-    return await this.productRepository.save(product);
+    const saved = await this.productRepository.save(product);
+    await this.invalidateProductsListCache();
+    return saved;
   }
 
   async remove(id: string) {
@@ -202,6 +236,7 @@ export class ProductsService {
 
     if (orderLineCount > 0) {
       await this.productRepository.softRemove(product);
+      await this.invalidateProductsListCache();
 
       return {
         message: 'Product archived successfully'
@@ -209,6 +244,7 @@ export class ProductsService {
     }
 
     await this.productRepository.softRemove(product);
+    await this.invalidateProductsListCache();
 
     return {
       message: 'Product deleted successfully',
@@ -227,6 +263,7 @@ export class ProductsService {
     product.stockQuantity = newStock;
 
     await this.productRepository.save(product);
+    await this.invalidateProductsListCache();
 
     return {
       message: 'Stock adjusted successfully',

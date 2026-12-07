@@ -16,6 +16,7 @@ import { GetOrdersQueryDto } from './dto/get-orders-query.dto';
 
 import { OrderStatus } from './enums/order-status.enum';
 import { InvoicesService } from 'src/invoices/invoices.service';
+import { RedisService } from 'src/redis/redis.service';
 
 @Injectable()
 export class OrdersService {
@@ -29,12 +30,14 @@ export class OrdersService {
     private readonly invoicesService: InvoicesService,
 
     private readonly dataSource: DataSource,
+
+    private readonly redisService: RedisService,
   ) { }
 
   async create(createOrderDto: CreateOrderDto) {
     const { customerId, orderDate, paymentMethod, shippingAddress, lines } = createOrderDto;
 
-    return this.dataSource.transaction(
+    const createdOrder = await this.dataSource.transaction(
       async (manager) => {
         const customer = await manager.findOne(Customer, {
           where: {
@@ -116,9 +119,37 @@ export class OrdersService {
         return finalOrder;
       },
     );
+
+    await Promise.all([
+      this.invalidateOrdersCache(),
+      this.redisService.bumpVersion('customers:version'),
+      this.redisService.bumpVersion('invoices:version'),
+    ]);
+
+    return createdOrder;
   }
 
   async findAll(query: GetOrdersQueryDto) {
+    const cacheKey = await this.redisService.buildVersionedKey(
+      'orders:list',
+      'orders:version',
+      {
+        status: query.status ?? 'all',
+        customerId: query.customerId ?? '',
+        from: query.from ?? '',
+        to: query.to ?? '',
+        search: query.search?.trim() ?? '',
+        page: query.page ?? 1,
+        limit: query.limit ?? 10,
+      },
+    );
+
+    return this.redisService.getOrSetWithLock(cacheKey, 120, () =>
+      this.fetchOrdersFromDatabase(query),
+    );
+  }
+
+  private async fetchOrdersFromDatabase(query: GetOrdersQueryDto) {
     const { status, customerId, from, to, search, page = 1, limit = 10 } = query;
     const skip = (page - 1) * limit;
 
@@ -205,7 +236,12 @@ export class OrdersService {
 
     Object.assign(order, updateOrderDto);
 
-    return this.orderRepository.save(order);
+    const saved = await this.orderRepository.save(order);
+    await Promise.all([
+      this.invalidateOrdersCache(),
+      this.redisService.bumpVersion('customers:version'),
+    ]);
+    return saved;
   }
 
   async updateStatus(id: string, updateOrderStatusDto: UpdateOrderStatusDto) {
@@ -231,7 +267,9 @@ export class OrdersService {
 
     order.status = newStatus;
 
-    return this.orderRepository.save(order);
+    const saved = await this.orderRepository.save(order);
+    await this.invalidateOrdersCache();
+    return saved;
   }
 
   async remove(id: string) {
@@ -241,7 +279,7 @@ export class OrdersService {
       throw new ConflictException('Only pending orders can be deleted');
     }
 
-    return this.dataSource.transaction(
+    const result = await this.dataSource.transaction(
       async (manager) => {
         await manager.delete(OrderLine,
           {
@@ -260,6 +298,20 @@ export class OrdersService {
         };
       },
     );
+
+    await Promise.all([
+      this.invalidateOrdersCache(),
+      this.redisService.bumpVersion('customers:version'),
+    ]);
+
+    return result;
+  }
+
+  private async invalidateOrdersCache() {
+    await Promise.all([
+      this.redisService.bumpVersion('orders:version'),
+      this.redisService.bumpVersion('dashboard:version'),
+    ]);
   }
 
 }

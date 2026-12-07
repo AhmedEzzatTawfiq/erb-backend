@@ -10,6 +10,7 @@ import { Category } from './entities/category.entity';
 import { CreateCategoryDto } from './dto/create-category.dto';
 import { UpdateCategoryDto } from './dto/update-category.dto';
 import { Product } from 'src/products/entities/product.entity';
+import { RedisService } from 'src/redis/redis.service';
 
 @Injectable()
 export class CategoriesService {
@@ -19,6 +20,8 @@ export class CategoriesService {
 
     @InjectRepository(Product)
     private readonly productRepository: Repository<Product>,
+
+    private readonly redisService: RedisService,
   ) {}
 
   async create(createCategoryDto: CreateCategoryDto) {
@@ -34,31 +37,40 @@ export class CategoriesService {
 
     const category = this.categoryRepository.create(createCategoryDto);
 
-    return this.categoryRepository.save(category);
+    const saved = await this.categoryRepository.save(category);
+    await this.redisService.deleteKey('categories:all');
+    return saved;
   }
 
   async findAll() {
-    return this.categoryRepository.find({
-      order: {
-        name: 'ASC',
-      },
-    });
+    return this.redisService.getOrSetWithLock('categories:all', 600, () =>
+      this.categoryRepository.find({
+        order: {
+          name: 'ASC',
+        },
+      }),
+    );
   }
 
   async findOne(id: string) {
-    const category = await this.categoryRepository.findOne({
-      where: { id },
+    return this.redisService.getOrSetWithLock(`categories:item:${id}`, 600, async () => {
+      const category = await this.categoryRepository.findOne({
+        where: { id },
+      });
+
+      if (!category) {
+        throw new NotFoundException('Category not found');
+      }
+
+      return category;
     });
-
-    if (!category) {
-      throw new NotFoundException('Category not found');
-    }
-
-    return category;
   }
 
   async update(id: string,updateCategoryDto: UpdateCategoryDto) {
-    const category = await this.findOne(id);
+    const category = await this.categoryRepository.findOne({ where: { id } });
+    if (!category) {
+      throw new NotFoundException('Category not found');
+    }
 
     if (updateCategoryDto.name) {
       const existingCategory = await this.categoryRepository.findOne({
@@ -74,11 +86,21 @@ export class CategoriesService {
 
     Object.assign(category, updateCategoryDto);
 
-    return this.categoryRepository.save(category);
+    const saved = await this.categoryRepository.save(category);
+    await Promise.all([
+      this.redisService.deleteKey('categories:all'),
+      this.redisService.deleteKey(`categories:item:${id}`),
+      this.redisService.bumpVersion('products:version'),
+      this.redisService.bumpVersion('suppliers:version'),
+    ]);
+    return saved;
   }
 
   async remove(id: string) {
-    const category = await this.findOne(id);
+    const category = await this.categoryRepository.findOne({ where: { id } });
+    if (!category) {
+      throw new NotFoundException('Category not found');
+    }
 
     const productCount = await this.productRepository.count({
       where: {
@@ -91,6 +113,10 @@ export class CategoriesService {
     }
 
     await this.categoryRepository.remove(category);
+    await Promise.all([
+      this.redisService.deleteKey('categories:all'),
+      this.redisService.deleteKey(`categories:item:${id}`),
+    ]);
 
     return {
       message: 'Category deleted successfully',

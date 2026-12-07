@@ -10,6 +10,7 @@ import { OrderLine } from '../orders/entities/order-line.entity';
 import { InjectRepository } from '@nestjs/typeorm';
 import { GetInvoicesQueryDto } from './dto/get-invoices-query.dto';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { RedisService } from 'src/redis/redis.service';
 
 @Injectable()
 export class InvoicesService {
@@ -18,6 +19,8 @@ export class InvoicesService {
 
     @InjectRepository(Invoice)
     private readonly invoiceRepository: Repository<Invoice>,
+
+    private readonly redisService: RedisService,
   ) { }
 
   async createFromOrder(manager: EntityManager, orderId: string) {
@@ -78,6 +81,26 @@ export class InvoicesService {
 
 
   async findAll(query: GetInvoicesQueryDto) {
+    const cacheKey = await this.redisService.buildVersionedKey(
+      'invoices:list',
+      'invoices:version',
+      {
+        status: query.status ?? 'all',
+        customerId: query.customerId ?? '',
+        from: query.from ?? '',
+        to: query.to ?? '',
+        search: query.search?.trim() ?? '',
+        page: query.page ?? 1,
+        limit: query.limit ?? 10,
+      },
+    );
+
+    return this.redisService.getOrSetWithLock(cacheKey, 120, () =>
+      this.fetchInvoicesFromDatabase(query),
+    );
+  }
+
+  private async fetchInvoicesFromDatabase(query: GetInvoicesQueryDto) {
     const { status, customerId, from, to, search, page = 1, limit = 10 } = query;
     const skip = (page - 1) * limit;
 
@@ -158,7 +181,9 @@ export class InvoicesService {
       invoice.status = InvoiceStatus.PAID;
       invoice.paidAt = new Date();
 
-      return this.invoiceRepository.save(invoice);
+      const saved = await this.invoiceRepository.save(invoice);
+      await this.invalidateInvoicesCache();
+      return saved;
     }
 
     throw new ConflictException(`Cannot change invoice status to ${status}`);
@@ -179,6 +204,15 @@ export class InvoicesService {
       .where('status = :status', { status: InvoiceStatus.PENDING })
       .andWhere('dueDate < :today', { today })
       .execute();
+
+    await this.invalidateInvoicesCache();
+  }
+
+  private async invalidateInvoicesCache() {
+    await Promise.all([
+      this.redisService.bumpVersion('invoices:version'),
+      this.redisService.bumpVersion('dashboard:version'),
+    ]);
   }
 
 }
